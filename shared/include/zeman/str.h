@@ -135,6 +135,14 @@ bool str_copy_truncated(Str s, char *buffer, size_t capacity);
 int32_t str_utf8_sequence_size(Str text);
 
 /**
+ * text in lower case, copied into buffer, a char array of capacity bytes, for searching in any
+ * case: A to Z, and the capitals of Latin-1 in UTF-8, such as A and O with umlauts, which
+ * Finnish titles use. Other bytes are copied as they are. Cut at capacity, and not terminated;
+ * the result is a view of buffer.
+ */
+Str str_fold_case(Str text, char *buffer, size_t capacity);
+
+/**
  * Starts an empty builder that writes into buffer, which has room for capacity bytes.
  */
 void str_builder_init(Str_Builder *builder, char *buffer, size_t capacity);

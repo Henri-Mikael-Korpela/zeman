@@ -55,7 +55,7 @@ typedef struct Tasks_View_Hit {
 typedef struct Tasks_View_Filter {
     int64_t from_minute;  // The task must end at or after it
     int64_t to_minute;    // The task must start at or before it
-    Str name;             // Case-folded, see tasks_view_fold; empty matches every title
+    Str name;             // Case-folded, see str_fold_case; empty matches every title
     Str problem;          // Why a box could not be read, for the header; empty when none
 } Tasks_View_Filter;
 
@@ -72,7 +72,6 @@ static Str tasks_view_filter_bound(Str date_text, Str time_text, char const *dat
                                    char const *time_problem, int32_t minute_default,
                                    int64_t *minute);
 static bool tasks_view_matches(Task_Occurrence const *occurrence, Tasks_View_Filter const *filter);
-static Str tasks_view_fold(Str text, char *buffer, size_t capacity);
 static Tasks_View_Hit tasks_view_draw_column(Tasks_View const *view, App const *app,
                                              Tasks_View_Filter const *filter, Task_Group group,
                                              int32_t count, Rectangle header, Rectangle cell);
@@ -281,7 +280,7 @@ static Tasks_View_Filter tasks_view_filter_read(Tasks_View const *view, char *na
                                  .name = STR(""), .problem = STR("") };
     Str const spaces = STR(" ");
     Str const name = str_trim_any(str_from_cstr(view->search[TASKS_VIEW_FIELD_NAME]), spaces);
-    filter.name = tasks_view_fold(name, name_buffer, name_capacity);
+    filter.name = str_fold_case(name, name_buffer, name_capacity);
     Str const from_problem = tasks_view_filter_bound(
         str_trim_any(str_from_cstr(view->search[TASKS_VIEW_FIELD_FROM_DATE]), spaces),
         str_trim_any(str_from_cstr(view->search[TASKS_VIEW_FIELD_FROM_TIME]), spaces),
@@ -343,7 +342,7 @@ static bool tasks_view_matches(Task_Occurrence const *occurrence, Tasks_View_Fil
     Event const *task = &occurrence->task;
     if (filter->name.length > 0) {
         char title_buffer[EVENT_TITLE_SIZE] = "";
-        Str const title = tasks_view_fold(str_from_cstr(task->title), title_buffer,
+        Str const title = str_fold_case(str_from_cstr(task->title), title_buffer,
                                           sizeof(title_buffer));
         if (str_find(title, filter->name) == STR_NOT_FOUND) {
             return false;
@@ -364,35 +363,6 @@ static bool tasks_view_matches(Task_Occurrence const *occurrence, Tasks_View_Fil
         return false;
     }
     return end >= filter->from_minute;
-}
-
-/**
- * text in lower case, copied into buffer, so that a search finds a title in any case: A to Z,
- * and the capitals of Latin-1 in UTF-8, such as A and O with umlauts, which Finnish titles use.
- * Other bytes are copied as they are. Cut at capacity, as both texts fit in a title's size.
- */
-static Str tasks_view_fold(Str text, char *buffer, size_t capacity) {
-    assert(capacity > 0);
-
-    size_t length = text.length;
-    if (length > capacity) {
-        length = capacity;
-    }
-    // Latin-1's capitals are U+00C0 to U+00DE, except U+00D7, the multiplication sign; in UTF-8
-    // 0xC3 then 0x80 to 0x9E, and their small letters 0x20 above.
-    unsigned char const lead_latin1 = 0xC3;
-    for (size_t i = 0; i < length; i++) {
-        unsigned char byte = (unsigned char)text.data[i];
-        if (byte >= 'A' && byte <= 'Z') {
-            byte = (unsigned char)(byte + ('a' - 'A'));
-        }
-        bool const after_lead = i > 0 && (unsigned char)text.data[i - 1] == lead_latin1;
-        if (after_lead && byte >= 0x80 && byte <= 0x9E && byte != 0x97) {
-            byte = (unsigned char)(byte + 0x20);
-        }
-        buffer[i] = (char)byte;
-    }
-    return str_make(buffer, length);
 }
 
 /**

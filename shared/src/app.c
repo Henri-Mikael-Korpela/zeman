@@ -62,6 +62,12 @@ enum {
     // The Month/Week/Day selector: one toggle per range.
     RANGE_ITEM_WIDTH_PIXELS = 72,
     RANGE_BAR_HEIGHT_PIXELS = 28,
+    // The button that empties the search box, and the room between the two.
+    SEARCH_BUTTON_WIDTH_PIXELS = 80,
+    SEARCH_GAP_PIXELS = 8,
+    // Where a text box's own text starts, so that the hint in an empty box sits where typed
+    // text will.
+    SEARCH_TEXT_INSET_PIXELS = 6,
     GRID_COLUMN_COUNT = 7,
     // Six weeks always cover a whole month, whatever weekday it starts on.
     GRID_ROW_COUNT = 6,
@@ -630,6 +636,7 @@ typedef struct App {
     // The focused item was just chosen in the calendar: the panel scrolls its card into sight.
     bool panel_reveal_focused;
     bool events_truncated;
+    bool search_active;             // The search box is being typed into
     bool touch;                     // See App_Config
     bool input_enabled;             // See app_set_input_enabled
     // Five-minute steps with a magnifier on the timeline, toggled with Z. A toggle rather than a
@@ -638,6 +645,11 @@ typedef struct App {
     bool created;
     char status[STATUS_SIZE];       // Message for the status bar, cleared on navigation
     char info[INFO_SIZE];           // Shown first in the status bar, see app_set_info
+    // What is typed in the search box; only items whose title holds it show. Empty shows all.
+    char search[EVENT_TITLE_SIZE];
+    // Whether events[i] matches the search, worked out by app_sync once a frame, because every
+    // day cell goes through every event.
+    bool events_shown[EVENT_COUNT_MAX];
 } App;
 
 // A text broken into lines no wider than a given width: where each line starts in the text and
@@ -664,6 +676,7 @@ typedef struct Timeline_Item {
 typedef struct Layout {
     Rectangle header;
     Rectangle range_bar;  // The Month/Week/Day selector; empty when not shown
+    Rectangle search;     // The search box and its Clear button; empty when not shown
     Rectangle weekdays;
     // The week numbers left of the month's rows, or the one number of a week or day in the
     // gutter beside its day cells, with the cells starting after them at grid.x.
@@ -690,6 +703,8 @@ static void fonts_unload(Fonts *fonts);
 static void app_handle_keys(App *app, Layout const *layout);
 static Date app_handle_keys_pointer(App const *app, Layout const *layout, Date target);
 static void app_select(App *app, Date date);
+static bool app_search_matches(App const *app, Str title);
+static void app_search_reveal(App *app, Str title);
 static void app_sync(App *app);
 static void app_load_events(App *app, Date month, uint64_t revision);
 static Event const *app_event_find(App const *app, int64_t id);
@@ -697,7 +712,7 @@ static int64_t app_event_first_on_day(App const *app, int32_t day_number);
 static void app_form_open(App *app, Date date, int32_t kind);
 static void app_form_open_edit(App *app, Event const *event);
 static void app_form_load_links(App *app);
-static void app_form_clipboard(App *app);
+static void app_text_clipboard(App *app, char *text, int32_t text_size);
 static void app_form_submit(App *app);
 static bool app_form_save_links(App *app, int64_t id, int32_t kind, bool inserted);
 static void app_event_delete(App *app, int64_t id);
@@ -719,6 +734,7 @@ static int32_t app_visible_item_count(App const *app);
 static Rectangle grid_cell_rectangle(Layout const *layout, int32_t cell_index);
 static Date grid_first_date(Date month);
 static void draw_header(App *app, Layout const *layout);
+static void draw_search(App *app, Rectangle area);
 static void draw_weekdays(Fonts const *fonts, Layout const *layout, Date first);
 static void draw_grid(App *app, Layout const *layout);
 static void draw_week_numbers(App const *app, Layout const *layout);
@@ -1080,11 +1096,18 @@ void app_frame(App *app, Rectangle area) {
                             .zoom = scale });
     int32_t const range_before = app->range;
     Date const selected_before = app->selected;
+    char search_before[sizeof(app->search)] = "";
+    memcpy(search_before, app->search, sizeof(search_before));
     draw_header(app, &layout);
+    if (layout.search.width > 0.0f) {
+        draw_search(app, layout.search);
+    }
     // The header's toggle, or its arrows, may have changed the range or the selection after the
     // layout and the visible dates were worked out. Drawing the grid with the old ones for one
-    // frame shows a month's cells in a week's layout, or the reverse, as a flash.
-    if (app->range != range_before || !date_equal(app->selected, selected_before)) {
+    // frame shows a month's cells in a week's layout, or the reverse, as a flash. The search box
+    // may have changed which items show, which what is drawn below must agree with.
+    if (app->range != range_before || !date_equal(app->selected, selected_before) ||
+        strcmp(app->search, search_before) != 0) {
         app_sync(app);
         layout = layout_compute(area.width / scale, area.height / scale, app->form.open,
                                 app->range, app_untimed_count_max(app));
@@ -1167,6 +1190,9 @@ App_Cursor app_cursor(App const *app) {
 }
 
 bool app_text_input_active(App const *app) {
+    if (app->search_active) {
+        return true;
+    }
     return app->form.open && app->form.field_active != FORM_FIELD_NONE;
 }
 
@@ -1254,7 +1280,18 @@ static void fonts_unload(Fonts *fonts) {
 
 static void app_handle_keys(App *app, Layout const *layout) {
     // Android's Back button does what Escape does on the desktop.
-    if (IsKeyPressed(KEY_ESCAPE) || IsKeyPressed(KEY_BACK)) {
+    bool const escape = IsKeyPressed(KEY_ESCAPE) || IsKeyPressed(KEY_BACK);
+    // First, because while the search box is typed into, keys are its own, form or no form.
+    if (app->search_active) {
+        if (escape) {
+            app->search[0] = '\0';
+            app->search_active = false;
+        } else if (IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL)) {
+            app_text_clipboard(app, app->search, (int32_t)sizeof(app->search));
+        }
+        return;
+    }
+    if (escape) {
         if (app->form.open && app->form.picker_open) {
             // The picker is over the form: Escape closes what is on top first.
             app->form.picker_open = false;
@@ -1298,7 +1335,10 @@ static void app_handle_keys(App *app, Layout const *layout) {
             app->form.field_active = form_field_next(&app->form, backwards);
         }
         if (IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL)) {
-            app_form_clipboard(app);
+            int32_t const field = app->form.field_active;
+            assert(field < FORM_FIELD_COUNT);
+            assert(field != FORM_FIELD_DESCRIPTION); // Its page handles its own keys.
+            app_text_clipboard(app, app->form.text[field], FORM_FIELD_SIZES[field]);
         }
         return;
     }
@@ -1377,6 +1417,31 @@ static void app_select(App *app, Date date) {
 }
 
 /**
+ * Whether the title holds what is searched for, in any case, ignoring spaces around it.
+ */
+static bool app_search_matches(App const *app, Str title) {
+    char name_buffer[EVENT_TITLE_SIZE] = "";
+    Str const name = str_fold_case(str_trim_any(str_from_cstr(app->search), STR(" ")),
+                                   name_buffer, sizeof(name_buffer));
+    if (name.length == 0) {
+        return true;
+    }
+    char title_buffer[EVENT_TITLE_SIZE] = "";
+    Str const folded = str_fold_case(title, title_buffer, sizeof(title_buffer));
+    return str_find(folded, name) != STR_NOT_FOUND;
+}
+
+/**
+ * Empties the search when it would hide an item that the user is being taken to, such as one
+ * just saved, which would otherwise seem to be lost.
+ */
+static void app_search_reveal(App *app, Str title) {
+    if (!app_search_matches(app, title)) {
+        app->search[0] = '\0';
+    }
+}
+
+/**
  * Brings derived state up to date before drawing: the date and time, the loaded events and the
  * focused event, which is always one of the events on the selected date.
  */
@@ -1395,10 +1460,14 @@ static void app_sync(App *app) {
     }
     // After loading, because a month view starts from the loaded month.
     app->visible_first = range_first_date(app);
+    for (int32_t i = 0; i < app->event_count; i++) {
+        app->events_shown[i] = app_search_matches(app, str_from_cstr(app->events[i].title));
+    }
 
     int32_t selected_day = date_to_day_number(app->selected);
     Event const *focused = app_event_find(app, app->event_focused_id);
-    if (focused == NULL || !event_occurs_on_day(focused, selected_day)) {
+    if (focused == NULL || !event_occurs_on_day(focused, selected_day) ||
+        !app->events_shown[focused - app->events]) {
         app->event_focused_id = app_event_first_on_day(app, selected_day);
     }
 }
@@ -1494,7 +1563,7 @@ static Event const *app_event_find(App const *app, int64_t id) {
 
 static int64_t app_event_first_on_day(App const *app, int32_t day_number) {
     for (int32_t i = 0; i < app->event_count; i++) {
-        if (event_occurs_on_day(&app->events[i], day_number)) {
+        if (app->events_shown[i] && event_occurs_on_day(&app->events[i], day_number)) {
             return app->events[i].id;
         }
     }
@@ -1550,6 +1619,7 @@ static void app_form_submit(App *app) {
     }
 
     form_close(&app->form);
+    app_search_reveal(app, str_from_cstr(event.title));
     // Show the event at once, focused, so that its card is visible. An edited event that
     // still occurs on the selected day stays there, rather than jumping to its first start.
     int32_t start_day = 0;
@@ -1571,13 +1641,10 @@ static void app_form_submit(App *app) {
  * status bar says. GLFW drops the control characters these keys type, so the text box itself
  * sees nothing of them. On Android raylib has no clipboard, and pasting finds nothing.
  */
-static void app_form_clipboard(App *app) {
-    Form *form = &app->form;
-    int32_t const field = form->field_active;
-    assert(field >= 0);
-    assert(field < FORM_FIELD_COUNT);
-    assert(field != FORM_FIELD_DESCRIPTION); // Its page handles its own keys.
-    char *text = form->text[field];
+static void app_text_clipboard(App *app, char *text, int32_t text_size) {
+    assert(text != NULL);
+    assert(text_size > 0);
+
     bool const cut = IsKeyPressed(KEY_X);
     if (IsKeyPressed(KEY_C) || cut) {
         if (text[0] == '\0') {
@@ -1606,7 +1673,7 @@ static void app_form_clipboard(App *app) {
         if (cursor_index > length) {
             cursor_index = length; // raygui clamps it only when it next draws the box.
         }
-        text_box_cursor_index_set(text_box_paste(text, FORM_FIELD_SIZES[field], cursor_index,
+        text_box_cursor_index_set(text_box_paste(text, text_size, cursor_index,
                                                  str_from_cstr(clipboard)));
     }
 }
@@ -1617,6 +1684,7 @@ static void app_form_clipboard(App *app) {
  */
 static void app_form_open(App *app, Date date, int32_t kind) {
     app->event_delete_id = 0;
+    app->search_active = false;
     form_open(&app->form, date, kind);
     app_form_load_links(app);
 }
@@ -1624,6 +1692,7 @@ static void app_form_open(App *app, Date date, int32_t kind) {
 static void app_form_open_edit(App *app, Event const *event) {
     assert(event->id > 0);
 
+    app->search_active = false;
     form_open_edit(&app->form, event);
     app_form_load_images(app, event->id);
     app_form_load_attachments(app, event->id);
@@ -1747,7 +1816,9 @@ static Layout layout_compute(float width, float height, bool form_open, int32_t 
     layout.range_bar = (Rectangle){ padding + calendar_width - range_width,
                                     padding + (HEADER_HEIGHT_PIXELS - RANGE_BAR_HEIGHT_PIXELS) / 2,
                                     range_width, RANGE_BAR_HEIGHT_PIXELS };
-    float weekdays_y = layout.header.y + layout.header.height + padding / 2;
+    layout.search = (Rectangle){ padding, layout.header.y + layout.header.height + padding / 2,
+                                 calendar_width, FIELD_HEIGHT_PIXELS };
+    float weekdays_y = layout.search.y + layout.search.height + padding / 2;
     layout.weekdays = (Rectangle){ padding, weekdays_y, calendar_width, WEEKDAY_HEIGHT_PIXELS };
     float grid_y = weekdays_y + WEEKDAY_HEIGHT_PIXELS;
     layout.grid = (Rectangle){ padding, grid_y, calendar_width,
@@ -1838,7 +1909,8 @@ static int32_t app_untimed_count_max(App const *app) {
         int32_t count = 0;
         for (int32_t i = 0; i < app->event_count; i++) {
             Event const *event = &app->events[i];
-            if (!event_is_timed(event) && event_occurs_on_day(event, first_day + day)) {
+            if (app->events_shown[i] && !event_is_timed(event) &&
+                event_occurs_on_day(event, first_day + day)) {
                 count++;
             }
         }
@@ -1958,7 +2030,7 @@ static int32_t app_visible_item_count(App const *app) {
     int32_t count = 0;
     for (int32_t i = 0; i < app->event_count; i++) {
         for (int32_t day = 0; day < day_count; day++) {
-            if (event_occurs_on_day(&app->events[i], first_day + day)) {
+            if (app->events_shown[i] && event_occurs_on_day(&app->events[i], first_day + day)) {
                 count++;
                 break;
             }
@@ -1989,6 +2061,8 @@ static Layout layout_compute_portrait(float width, float height, bool form_open,
     // The header has no room beside its buttons and title, so the range selector gets a row.
     layout.range_bar = (Rectangle){ padding, top, content_width, RANGE_BAR_HEIGHT_PIXELS };
     top += RANGE_BAR_HEIGHT_PIXELS + padding;
+    layout.search = (Rectangle){ padding, top, content_width, FIELD_HEIGHT_PIXELS };
+    top += FIELD_HEIGHT_PIXELS + padding;
     float grid_height = (bottom - top) * GRID_HEIGHT_PERCENT_PORTRAIT / 100.0f -
                         WEEKDAY_HEIGHT_PIXELS;
     layout.weekdays = (Rectangle){ padding, top, content_width, WEEKDAY_HEIGHT_PIXELS };
@@ -2062,6 +2136,33 @@ static void draw_header(App *app, Layout const *layout) {
         style = &app->fonts.ui;
     }
     draw_text_centered(style, str_from_cstr(title), area, style_color(TEXT_COLOR_NORMAL));
+}
+
+/**
+ * The search box across the calendar, with its hint while it is empty and not typed into, and a
+ * button that empties it, which a touch screen without an Escape key needs.
+ */
+static void draw_search(App *app, Rectangle area) {
+    assert(area.width > SEARCH_BUTTON_WIDTH_PIXELS + SEARCH_GAP_PIXELS);
+    assert(area.height > 0.0f);
+
+    Rectangle const box = { area.x, area.y,
+                            area.width - SEARCH_BUTTON_WIDTH_PIXELS - SEARCH_GAP_PIXELS,
+                            area.height };
+    Rectangle const button = { area.x + area.width - SEARCH_BUTTON_WIDTH_PIXELS, area.y,
+                               SEARCH_BUTTON_WIDTH_PIXELS, area.height };
+    // raygui returns true when edit mode should toggle, as in the form's fields.
+    if (GuiTextBox(box, app->search, (int)sizeof(app->search), app->search_active)) {
+        app->search_active = !app->search_active;
+    }
+    if (app->search[0] == '\0' && !app->search_active) {
+        draw_text(&app->fonts.ui, STR("Search by name"), box.x + SEARCH_TEXT_INSET_PIXELS,
+                  box.y + (box.height - TEXT_SIZE_PIXELS) / 2, style_color(TEXT_COLOR_DISABLED));
+    }
+    if (GuiButton(button, "Clear")) {
+        app->search[0] = '\0';
+        app->search_active = false;
+    }
 }
 
 /**
@@ -2494,8 +2595,8 @@ static void draw_grid_ghost_cell(App const *app, Event const *event, Rectangle c
     for (int32_t i = 0; i < app->event_count; i++) {
         Event const *other = &app->events[i];
         bool const counted = multi_day == (event_duration_days(other) > 0) || !multi_day;
-        if (counted && other->id != event->id && event_in_day_cell(other, app->range) &&
-            event_occurs_on_day(other, day_number)) {
+        if (app->events_shown[i] && counted && other->id != event->id &&
+            event_in_day_cell(other, app->range) && event_occurs_on_day(other, day_number)) {
             slot++;
         }
     }
@@ -3763,7 +3864,8 @@ static int32_t timeline_items_collect(App const *app, int32_t day_number, Array_
     int32_t count = 0;
     for (int32_t i = 0; i < app->event_count; i++) {
         Event const *event = &app->events[i];
-        if (event_is_timed(event) && event_occurs_on_day(event, day_number)) {
+        if (app->events_shown[i] && event_is_timed(event) &&
+            event_occurs_on_day(event, day_number)) {
             timeline_items[count] = timeline_item_make(event, i);
             count++;
         }
@@ -4045,7 +4147,9 @@ static void draw_grid_cell_creation_markers(App const *app, Rectangle cell, int3
     }
     int32_t created_count = 0;
     for (int32_t i = 0; i < app->event_count; i++) {
-        created_count += (int32_t)event_created_on_day(&app->events[i], day_number);
+        if (app->events_shown[i]) {
+            created_count += (int32_t)event_created_on_day(&app->events[i], day_number);
+        }
     }
     // When not all fit, the last slot holds the "+" instead of a dot.
     int32_t dot_count_max = slot_count;
@@ -4056,7 +4160,7 @@ static void draw_grid_cell_creation_markers(App const *app, Rectangle cell, int3
     int32_t marker_count = 0;
     for (int32_t i = 0; i < app->event_count; i++) {
         Event const *event = &app->events[i];
-        if (!event_created_on_day(event, day_number)) {
+        if (!app->events_shown[i] || !event_created_on_day(event, day_number)) {
             continue;
         }
         if (marker_count == dot_count_max) {
@@ -4090,7 +4194,8 @@ static Bar_Hit draw_grid_cell_events(App const *app, Rectangle cell, int32_t day
     int32_t overlap_count = 0;
     for (int32_t i = 0; i < app->event_count; i++) {
         Event const *event = &app->events[i];
-        if (event_in_day_cell(event, app->range) && event_occurs_on_day(event, day_number)) {
+        if (app->events_shown[i] && event_in_day_cell(event, app->range) &&
+            event_occurs_on_day(event, day_number)) {
             overlap_count++;
         }
     }
@@ -4111,7 +4216,7 @@ static Bar_Hit draw_grid_cell_events(App const *app, Rectangle cell, int32_t day
             if ((event_duration_days(event) > 0) != multi_day_pass) {
                 continue;
             }
-            if (!event_in_day_cell(event, app->range)) {
+            if (!app->events_shown[i] || !event_in_day_cell(event, app->range)) {
                 continue;
             }
             if (event_occurrence_on_day(event, day_number, &start_day)) {
@@ -4295,6 +4400,8 @@ void app_show_item(App *app, Date date, int64_t id) {
     assert(date_is_valid(date));
     assert(id > 0);
 
+    // The item's title is not at hand when its month is not loaded, so any search is dropped.
+    app->search[0] = '\0';
     app_select(app, date);
     // Not app_focus_item, which needs the item loaded: the date's month may not be yet. app_sync
     // keeps the focus once it is, because the item occurs on the selected date.
@@ -4406,7 +4513,11 @@ static void draw_panel_events(App *app, Rectangle body) {
     }
 
     if (content_height == 0.0f) {
-        draw_text(&app->fonts.ui, STR("Nothing on this day."), body.x, list_top,
+        Str empty = STR("Nothing on this day.");
+        if (app->search[0] != '\0') {
+            empty = STR("No matches on this day.");
+        }
+        draw_text(&app->fonts.ui, empty, body.x, list_top,
                   style_color(TEXT_COLOR_DISABLED));
     } else if (list.height > 0.0f) {
         if (app->panel_reveal_focused) {
@@ -4434,7 +4545,8 @@ static float draw_panel_events_height(App const *app, float card_width) {
     float height = 0.0f;
     for (int32_t i = 0; i < app->event_count; i++) {
         int32_t start_day = 0;
-        if (!event_occurrence_on_day(&app->events[i], selected_day, &start_day)) {
+        if (!app->events_shown[i] ||
+            !event_occurrence_on_day(&app->events[i], selected_day, &start_day)) {
             continue;
         }
         if (height > 0.0f) {
@@ -4528,7 +4640,8 @@ static void draw_panel_events_list(App *app, Rectangle list) {
     for (int32_t i = 0; i < app->event_count; i++) {
         Event const *event = &app->events[i];
         int32_t start_day = 0;
-        if (!event_occurrence_on_day(event, selected_day, &start_day)) {
+        if (!app->events_shown[i] ||
+            !event_occurrence_on_day(event, selected_day, &start_day)) {
             continue;
         }
         float card_height = event_card_height(&app->fonts, event,
@@ -4574,7 +4687,8 @@ static void draw_panel_events_reveal(App *app, Rectangle list) {
     for (int32_t i = 0; i < app->event_count; i++) {
         Event const *event = &app->events[i];
         int32_t start_day = 0;
-        if (!event_occurrence_on_day(event, selected_day, &start_day)) {
+        if (!app->events_shown[i] ||
+            !event_occurrence_on_day(event, selected_day, &start_day)) {
             continue;
         }
         float const card_height = event_card_height(&app->fonts, event,
@@ -5310,6 +5424,7 @@ static void app_form_goto_task(App *app, Event const *task) {
     Event const copy = *task;
     form_close(&app->form);
     app->event_delete_id = 0;
+    app_search_reveal(app, str_from_cstr(copy.title));
     app_select(app, copy.start_date);
     app->event_focused_id = copy.id;
     app->panel_reveal_focused = true;

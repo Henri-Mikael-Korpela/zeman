@@ -123,6 +123,8 @@ The month view numbers each week in a narrow column on the left, and the week vi
 
 In the week and day views, a white line across today's hours marks the time now and moves on every minute; other days have none.
 
+To find items, click **Search by name** at the top of the calendar and type part of a title, in any case. The calendar and the day's cards then show only the matching items, in the days in view. **Clear**, or Escape while typing, shows everything again.
+
 ## Changing times by dragging and drawing
 
 These work in the week and day views on the desktop.

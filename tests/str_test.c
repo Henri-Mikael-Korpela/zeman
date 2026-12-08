@@ -45,6 +45,15 @@ static void test_find(void) {
     assert(str_find(STR("aaab"), STR("aab")) == 1);
 }
 
+static void test_fold_case(void) {
+    char buffer[16] = "";
+    assert(str_eq(str_fold_case(STR("AbC 1"), buffer, sizeof(buffer)), STR("abc 1")));
+    // A and O with umlauts, and the multiplication sign, which has no small letter.
+    assert(str_eq(str_fold_case(STR("\xC3\x84\xC3\x96\xC3\x97"), buffer, sizeof(buffer)),
+                  STR("\xC3\xA4\xC3\xB6\xC3\x97")));
+    assert(str_eq(str_fold_case(STR("ABC"), buffer, 2), STR("ab")));
+}
+
 static void test_split(void) {
     Str before = STR("unchanged");
     Str after = STR("unchanged");
@@ -129,6 +138,7 @@ int main(void) {
     test_trim();
     test_compare();
     test_find();
+    test_fold_case();
     test_split();
     test_numbers();
     test_cstr_boundaries();

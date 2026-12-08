@@ -207,6 +207,30 @@ int32_t str_utf8_sequence_size(Str text) {
     return size;
 }
 
+Str str_fold_case(Str text, char *buffer, size_t capacity) {
+    assert(capacity > 0);
+
+    size_t length = text.length;
+    if (length > capacity) {
+        length = capacity;
+    }
+    // Latin-1's capitals are U+00C0 to U+00DE, except U+00D7, the multiplication sign; in UTF-8
+    // 0xC3 then 0x80 to 0x9E, and their small letters 0x20 above.
+    unsigned char const lead_latin1 = 0xC3;
+    for (size_t i = 0; i < length; i++) {
+        unsigned char letter = (unsigned char)text.data[i];
+        if (letter >= 'A' && letter <= 'Z') {
+            letter = (unsigned char)(letter + ('a' - 'A'));
+        }
+        bool const after_lead = i > 0 && (unsigned char)text.data[i - 1] == lead_latin1;
+        if (after_lead && letter >= 0x80 && letter <= 0x9E && letter != 0x97) {
+            letter = (unsigned char)(letter + 0x20);
+        }
+        buffer[i] = (char)letter;
+    }
+    return str_make(buffer, length);
+}
+
 void str_builder_init(Str_Builder *builder, char *buffer, size_t capacity) {
     assert(builder != NULL);
     assert(buffer != NULL || capacity == 0);
